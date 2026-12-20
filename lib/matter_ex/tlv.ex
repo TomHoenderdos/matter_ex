@@ -34,7 +34,8 @@ defmodule MatterEx.TLV do
     - `:null` — null value
     - `{:struct, map}` — structure (map with integer context tags)
     - `{:array, list}` — array (ordered, anonymous elements)
-    - `{:list, list | map}` — list (ordered, may have tags)
+    - `{:list, list | map}` — list; in a list, `{tag, value}` elements are
+      context-tagged and keep their order (tags may repeat)
 
   Decoding returns plain Elixir values: integers, booleans, floats, binaries,
   nil, maps (for structs), and lists (for arrays/lists).
@@ -61,6 +62,20 @@ defmodule MatterEx.TLV do
   @spec decode(binary()) :: term()
   def decode(binary) when is_binary(binary) do
     {_tag, value, _rest} = Decoder.decode_element(binary)
+    value
+  end
+
+  @doc """
+  Decode a TLV binary, keeping the order and tags of container elements.
+
+  Every struct, array and list becomes a list of `{tag, value}` in wire
+  order, where `tag` is a context tag number or `:anonymous`. Use this where
+  order or repeated tags matter, such as the distinguished names in a Matter
+  certificate. Raises on trailing bytes.
+  """
+  @spec decode_ordered(binary()) :: term()
+  def decode_ordered(binary) when is_binary(binary) do
+    {_tag, value, <<>>} = Decoder.decode_element_ordered(binary)
     value
   end
 end
