@@ -2,6 +2,7 @@ defmodule MatterEx.Crypto.OperationalCertificateTest do
   use ExUnit.Case, async: true
 
   alias MatterEx.Crypto.{Certificate, OperationalCertificate}
+  alias MatterEx.TestFabric
 
   # Test certificates from the Matter reference implementation, connectedhomeip
   # (src/credentials/tests/CHIPCert_test_vectors.cpp, Apache-2.0): the TLV form
@@ -428,5 +429,184 @@ defmodule MatterEx.Crypto.OperationalCertificateTest do
       assert OperationalCertificate.decode(before <> <<0x27, 0x1E>> <> rest) ==
                {:error, :invalid_certificate}
     end
+  end
+
+  describe "verify_noc/3" do
+    setup do
+      %{fabric: TestFabric.new(0x1D)}
+    end
+
+    test "returns whom a NOC the root signed names", %{fabric: fabric} do
+      {noc, _priv} = TestFabric.noc(fabric, 0x0102, cats: [0x0001_0001])
+
+      assert {:ok, %{node_id: 0x0102, fabric_id: 0x1D, case_authenticated_tags: [0x0001_0001]}} =
+               OperationalCertificate.verify_noc(noc, nil, fabric.root_public_key)
+    end
+
+    test "follows a chain through an ICAC", %{fabric: fabric} do
+      icac = TestFabric.icac(fabric)
+      {noc, _priv} = TestFabric.noc(fabric, 0x0102, issuer: icac.issuer)
+
+      assert {:ok, %{node_id: 0x0102}} =
+               OperationalCertificate.verify_noc(noc, icac.tlv, fabric.root_public_key)
+
+      assert {:error, :invalid_certificate} =
+               OperationalCertificate.verify_noc(noc, nil, fabric.root_public_key)
+    end
+
+    test "refuses a NOC or ICAC another root signed", %{fabric: fabric} do
+      other = TestFabric.new(0x1D)
+      {noc, _priv} = TestFabric.noc(other, 0x0102)
+      icac = TestFabric.icac(other)
+      {icac_noc, _priv} = TestFabric.noc(fabric, 0x0102, issuer: icac.issuer)
+
+      assert {:error, :invalid_certificate} =
+               OperationalCertificate.verify_noc(noc, nil, fabric.root_public_key)
+
+      assert {:error, :invalid_certificate} =
+               OperationalCertificate.verify_noc(icac_noc, icac.tlv, fabric.root_public_key)
+    end
+
+    test "accepts an ICAC that names no fabric", %{fabric: fabric} do
+      icac = TestFabric.icac(fabric)
+      icac_tlv = reissue(icac.tlv, fabric, &%{&1 | subject: [icac_id: 2]})
+      {noc, _priv} = TestFabric.noc(fabric, 0x0102, issuer: icac.issuer)
+
+      assert {:ok, %{fabric_id: 0x1D}} =
+               OperationalCertificate.verify_noc(noc, icac_tlv, fabric.root_public_key)
+    end
+
+    test "refuses an ICAC that may not sign certificates", %{fabric: fabric} do
+      icac = TestFabric.icac(fabric)
+      {noc, _priv} = TestFabric.noc(fabric, 0x0102, issuer: icac.issuer)
+
+      for change <- [
+            &Keyword.put(&1, :basic_constraints, %{ca: false}),
+            &Keyword.put(&1, :key_usage, [:crl_sign])
+          ] do
+        icac_tlv = reissue(icac.tlv, fabric, &%{&1 | extensions: change.(&1.extensions)})
+
+        assert {:error, :invalid_certificate} =
+                 OperationalCertificate.verify_noc(noc, icac_tlv, fabric.root_public_key)
+      end
+    end
+
+    test "refuses a NOC that is not a node certificate", %{fabric: fabric} do
+      {noc, _priv} = TestFabric.noc(fabric, 0x0102)
+
+      for change <- [
+            &Keyword.put(&1, :basic_constraints, %{ca: true}),
+            &Keyword.put(&1, :key_usage, [:key_cert_sign]),
+            &Keyword.put(&1, :ext_key_usage, [:client_auth]),
+            &Keyword.delete(&1, :ext_key_usage)
+          ] do
+        changed = reissue(noc, fabric, &%{&1 | extensions: change.(&1.extensions)})
+
+        assert {:error, :invalid_certificate} =
+                 OperationalCertificate.verify_noc(changed, nil, fabric.root_public_key)
+      end
+    end
+
+    test "refuses a NOC that does not name one operational node and fabric", %{fabric: fabric} do
+      {noc, _priv} = TestFabric.noc(fabric, 0x0102)
+
+      for subject <- [
+            [node_id: 0, fabric_id: 0x1D],
+            [node_id: 0xFFFF_FFFF_0000_0001, fabric_id: 0x1D],
+            [node_id: 0x0102, node_id: 0x0103, fabric_id: 0x1D],
+            [node_id: 0x0102, fabric_id: 0],
+            [node_id: 0x0102]
+          ] do
+        changed = reissue(noc, fabric, &%{&1 | subject: subject})
+
+        assert {:error, :invalid_certificate} =
+                 OperationalCertificate.verify_noc(changed, nil, fabric.root_public_key)
+      end
+    end
+
+    test "ignores an unknown extension unless it is critical", %{fabric: fabric} do
+      icac = TestFabric.icac(fabric)
+      {noc, _priv} = TestFabric.noc(fabric, 0x0102)
+      {icac_noc, _priv} = TestFabric.noc(fabric, 0x0102, issuer: icac.issuer)
+
+      oid = <<0x06, 3, 0x55, 0x1D, 0x7F>>
+      plain = <<0x30, 9, oid::binary, 0x04, 2, 0x05, 0>>
+      long = <<0x30, 0x81, 137, oid::binary, 0x04, 0x81, 129, 0::size(129 * 8)>>
+      critical = <<0x30, 12, oid::binary, 0x01, 1, 0xFF, 0x04, 2, 0x05, 0>>
+
+      with_extension = fn tlv, extension ->
+        reissue(tlv, fabric, &%{&1 | extensions: &1.extensions ++ [future: extension]})
+      end
+
+      for extension <- [plain, long] do
+        assert {:ok, %{node_id: 0x0102}} =
+                 OperationalCertificate.verify_noc(
+                   with_extension.(noc, extension),
+                   nil,
+                   fabric.root_public_key
+                 )
+      end
+
+      for extension <- [critical, plain <> critical] do
+        assert {:error, :invalid_certificate} =
+                 OperationalCertificate.verify_noc(
+                   with_extension.(noc, extension),
+                   nil,
+                   fabric.root_public_key
+                 )
+
+        assert {:error, :invalid_certificate} =
+                 OperationalCertificate.verify_noc(
+                   icac_noc,
+                   with_extension.(icac.tlv, extension),
+                   fabric.root_public_key
+                 )
+      end
+    end
+
+    test "refuses CATs that break the spec's rules", %{fabric: fabric} do
+      for cats <- [
+            [0x0001_0000],
+            [0x0001_0001, 0x0001_0002],
+            [0x0001_0001, 0x0002_0001, 0x0003_0001, 0x0004_0001]
+          ] do
+        {noc, _priv} = TestFabric.noc(fabric, 0x0102, cats: cats)
+
+        assert {:error, :invalid_certificate} =
+                 OperationalCertificate.verify_noc(noc, nil, fabric.root_public_key)
+      end
+    end
+
+    test "refuses an ICAC that names another fabric", %{fabric: fabric} do
+      icac = TestFabric.icac(fabric, fabric_id: 0x1E)
+      {noc, _priv} = TestFabric.noc(fabric, 0x0102, issuer: icac.issuer)
+
+      assert {:error, :invalid_certificate} =
+               OperationalCertificate.verify_noc(noc, icac.tlv, fabric.root_public_key)
+    end
+
+    test "refuses everything without a root key or a Matter NOC", %{fabric: fabric} do
+      {noc, _priv} = TestFabric.noc(fabric, 0x0102)
+      {pub, _priv} = Certificate.generate_keypair()
+
+      assert {:error, :invalid_certificate} = OperationalCertificate.verify_noc(noc, nil, nil)
+
+      assert {:error, :invalid_certificate} =
+               OperationalCertificate.verify_noc(
+                 MatterEx.CASE.Messages.encode_noc(0x0102, 0x1D, pub),
+                 nil,
+                 fabric.root_public_key
+               )
+    end
+  end
+
+  # A certificate re-signed by the fabric's root after `change`.
+  defp reissue(tlv, fabric, change) do
+    {:ok, cert} = OperationalCertificate.decode(tlv)
+
+    cert
+    |> change.()
+    |> OperationalCertificate.sign(fabric.root_private_key)
+    |> OperationalCertificate.encode()
   end
 end

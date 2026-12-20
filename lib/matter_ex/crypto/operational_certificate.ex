@@ -226,6 +226,53 @@ defmodule MatterEx.Crypto.OperationalCertificate do
 
   def verify(%__MODULE__{}, _issuer_public_key), do: false
 
+  @doc """
+  Checks an operational certificate chain and returns whom the NOC names.
+
+  `noc` and `icac` are in TLV form. The NOC must be signed by the ICAC, or
+  by the root if `icac` is nil, and the ICAC by the root with
+  `root_public_key`. The NOC must be a node certificate (not a CA, with
+  digitalSignature, clientAuth and serverAuth) that names one operational
+  node id, one fabric id and at most three valid CATs; an ICAC must be a CA
+  certificate (with keyCertSign) that names that fabric or none. Neither may
+  have a critical extension this module does not know. Validity periods are
+  not checked.
+  """
+  @spec verify_noc(term(), term() | nil, binary() | nil) ::
+          {:ok,
+           %{
+             node_id: non_neg_integer(),
+             fabric_id: non_neg_integer(),
+             case_authenticated_tags: [non_neg_integer()],
+             public_key: binary()
+           }}
+          | {:error, :invalid_certificate}
+  def verify_noc(noc, icac, root_public_key) when is_binary(root_public_key) do
+    with {:ok, signer_key, signer_fabric_ids} <- noc_signer(icac, root_public_key),
+         {:ok, noc} <- decode(noc),
+         true <- issued_as?(noc, false, :digital_signature),
+         [] <- [:client_auth, :server_auth] -- Keyword.get(noc.extensions, :ext_key_usage, []),
+         [node_id] <- Keyword.get_values(noc.subject, :node_id),
+         true <- node_id in 0x0000_0000_0000_0001..0xFFFF_FFEF_FFFF_FFFF,
+         [fabric_id] <- Keyword.get_values(noc.subject, :fabric_id),
+         true <- fabric_id != 0 and signer_fabric_ids in [[], [fabric_id]],
+         cats = Keyword.get_values(noc.subject, :case_authenticated_tag),
+         true <- valid_cats?(cats),
+         true <- verify(noc, signer_key) do
+      {:ok,
+       %{
+         node_id: node_id,
+         fabric_id: fabric_id,
+         case_authenticated_tags: cats,
+         public_key: noc.public_key
+       }}
+    else
+      _ -> {:error, :invalid_certificate}
+    end
+  end
+
+  def verify_noc(_noc, _icac, _root_public_key), do: {:error, :invalid_certificate}
+
   @doc "The X.509 DER form of a signed certificate."
   @spec to_der(t()) :: binary()
   def to_der(%__MODULE__{signature: <<_::binary-64>> = signature} = cert) do
@@ -251,6 +298,48 @@ defmodule MatterEx.Crypto.OperationalCertificate do
         der(0xA3, seq(der_form(cert.extensions, &extension/1)))
       ])
     )
+  end
+
+  # The key that signed the NOC, and the fabric ids the ICAC names.
+  defp noc_signer(nil, root_public_key), do: {:ok, root_public_key, []}
+
+  defp noc_signer(icac, root_public_key) do
+    with {:ok, icac} <- decode(icac),
+         true <- issued_as?(icac, true, :key_cert_sign),
+         true <- verify(icac, root_public_key) do
+      {:ok, icac.public_key, Keyword.get_values(icac.subject, :fabric_id)}
+    end
+  end
+
+  # At most three CATs, none with version 0 (the low 16 bits), and no
+  # identifier (the high 16 bits) twice.
+  defp valid_cats?(cats) do
+    identifiers = Enum.map(cats, &(&1 >>> 16))
+
+    length(cats) <= 3 and Enum.all?(cats, &(band(&1, 0xFFFF) != 0)) and
+      identifiers == Enum.uniq(identifiers)
+  end
+
+  defp issued_as?(cert, ca, usage) do
+    match?(%{ca: ^ca}, cert.extensions[:basic_constraints]) and
+      usage in Keyword.get(cert.extensions, :key_usage, []) and
+      cert.extensions |> Keyword.get_values(:future) |> Enum.all?(&ignorable?/1)
+  end
+
+  # X.509 only lets us ignore an unknown extension that is not critical. DER
+  # leaves `critical` out when it is false, so the value (an OCTET STRING)
+  # then follows the OID. The extension must fill the whole binary, or a peer
+  # could hide a critical one behind it.
+  defp ignorable?(extension) do
+    content =
+      case extension do
+        <<0x30, size, content::binary-size(size)>> when size < 0x80 -> content
+        <<0x30, 0x81, size, content::binary-size(size)>> -> content
+        <<0x30, 0x82, size::16, content::binary-size(size)>> -> content
+        _ -> <<>>
+      end
+
+    match?(<<0x06, size, _oid::binary-size(size), 0x04, _::binary>>, content)
   end
 
   # ── Both forms ─────────────────────────────────────────────────

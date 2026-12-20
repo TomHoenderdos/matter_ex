@@ -8,6 +8,7 @@ defmodule MatterEx.CASE do
   ## Device flow
 
       device = CASE.new_device(noc: noc, private_key: priv, ipk: ipk,
+                               root_public_key: root_pub,
                                node_id: 1, fabric_id: 1, local_session_id: 1)
       {:reply, :case_sigma2, sigma2, device} = CASE.handle(device, :case_sigma1, sigma1)
       {:established, :status_report, sr, session, device} = CASE.handle(device, :case_sigma3, sigma3)
@@ -15,6 +16,7 @@ defmodule MatterEx.CASE do
   ## Initiator flow
 
       init = CASE.new_initiator(noc: noc, private_key: priv, ipk: ipk,
+                                root_public_key: root_pub,
                                 node_id: 2, fabric_id: 1, local_session_id: 2,
                                 peer_node_id: 1, peer_fabric_id: 1)
       {:send, :case_sigma1, sigma1, init} = CASE.initiate(init)
@@ -25,7 +27,7 @@ defmodule MatterEx.CASE do
   require Logger
 
   alias MatterEx.CASE.Messages
-  alias MatterEx.Crypto.Certificate
+  alias MatterEx.Crypto.{Certificate, OperationalCertificate}
   alias MatterEx.Protocol.StatusReport
   alias MatterEx.Session
 
@@ -61,6 +63,9 @@ defmodule MatterEx.CASE do
 
   Required opts: `:noc`, `:private_key`, `:ipk`, `:node_id`, `:fabric_id`, `:local_session_id`
   Optional: `:icac`, `:fabric_index`, `:root_public_key`
+
+  The initiator's certificates must chain to `:root_public_key`, the
+  fabric's root; without it, Sigma3 fails with `:invalid_certificate`.
   """
   @spec new_device(keyword()) :: t()
   def new_device(opts) do
@@ -85,6 +90,10 @@ defmodule MatterEx.CASE do
   Required opts: `:noc`, `:private_key`, `:ipk`, `:node_id`, `:fabric_id`,
                  `:local_session_id`, `:peer_node_id`, `:peer_fabric_id`
   Optional: `:icac`, `:root_public_key`
+
+  The device's certificates must chain to `:root_public_key`, the fabric's
+  root, and name `:peer_node_id` in `:fabric_id`; without a root key, Sigma2
+  fails with `:invalid_certificate`.
   """
   @spec new_initiator(keyword()) :: t()
   def new_initiator(opts) do
@@ -332,20 +341,15 @@ defmodule MatterEx.CASE do
   end
 
   defp verify_and_send_sigma3(cs, msg, sigma2_bytes, shared_secret, tbe) do
-    # Extract responder's public key from NOC
-    case Messages.decode_noc(tbe.noc) do
-      {:ok, %{public_key: responder_pub}} ->
-        # Build TBS as TLV structure for verification
-        tbs2 = Messages.build_tbs(tbe.noc, tbe.icac, msg.responder_eph_pub, cs.eph_pub)
+    with {:ok, peer} <- verify_peer_certificates(cs, tbe) do
+      # Build TBS as TLV structure for verification
+      tbs2 = Messages.build_tbs(tbe.noc, tbe.icac, msg.responder_eph_pub, cs.eph_pub)
 
-        if Certificate.verify_raw(tbs2, tbe.signature, responder_pub) do
-          build_sigma3(cs, msg, sigma2_bytes, shared_secret)
-        else
-          {:error, :signature_verification_failed}
-        end
-
-      {:error, reason} ->
-        {:error, reason}
+      if Certificate.verify_raw(tbs2, tbe.signature, peer.public_key) do
+        build_sigma3(cs, msg, sigma2_bytes, shared_secret)
+      else
+        {:error, :signature_verification_failed}
+      end
     end
   end
 
@@ -406,63 +410,63 @@ defmodule MatterEx.CASE do
   end
 
   defp verify_sigma3_and_establish(cs, tbe, sigma3_bytes) do
-    # Extract initiator's public key from NOC
-    case Messages.decode_noc(tbe.noc) do
-      {:ok, %{public_key: initiator_pub, node_id: peer_node_id} = decoded_noc} ->
-        # Build TBS as TLV structure for verification
-        tbs3 = Messages.build_tbs(tbe.noc, tbe.icac, cs.peer_eph_pub, cs.eph_pub)
+    with {:ok, peer} <- verify_peer_certificates(cs, tbe) do
+      # Build TBS as TLV structure for verification
+      tbs3 = Messages.build_tbs(tbe.noc, tbe.icac, cs.peer_eph_pub, cs.eph_pub)
 
-        if Certificate.verify_raw(tbs3, tbe.signature, initiator_pub) do
-          # Full transcript = sigma1 || sigma2 || sigma3
-          full_transcript = cs.transcript <> sigma3_bytes
-          session_salt = cs.ipk <> :crypto.hash(:sha256, full_transcript)
+      if Certificate.verify_raw(tbs3, tbe.signature, peer.public_key) do
+        # Full transcript = sigma1 || sigma2 || sigma3
+        full_transcript = cs.transcript <> sigma3_bytes
+        session_salt = cs.ipk <> :crypto.hash(:sha256, full_transcript)
 
-          # Build status report and session
-          sr = %StatusReport{
-            general_code: StatusReport.general_success(),
-            protocol_id: 0x0000,
-            protocol_code: StatusReport.session_establishment_success()
-          }
+        # Build status report and session
+        sr = %StatusReport{
+          general_code: StatusReport.general_success(),
+          protocol_id: 0x0000,
+          protocol_code: StatusReport.session_establishment_success()
+        }
 
-          sr_payload = StatusReport.encode(sr)
+        sr_payload = StatusReport.encode(sr)
 
-          peer_subjects = case_peer_subjects(peer_node_id, decoded_noc)
+        cat_subjects =
+          Enum.map(peer.case_authenticated_tags, &Bitwise.bor(0xFFFFFFFD00000000, &1))
 
-          session =
-            Session.new(
-              local_session_id: cs.local_session_id,
-              peer_session_id: cs.peer_session_id,
-              encryption_key: cs.shared_secret,
-              salt: session_salt,
-              role: :responder,
-              local_node_id: cs.node_id,
-              peer_node_id: peer_node_id,
-              peer_subjects: peer_subjects,
-              auth_mode: :case,
-              fabric_index: cs.fabric_index
-            )
+        session =
+          Session.new(
+            local_session_id: cs.local_session_id,
+            peer_session_id: cs.peer_session_id,
+            encryption_key: cs.shared_secret,
+            salt: session_salt,
+            role: :responder,
+            local_node_id: cs.node_id,
+            peer_node_id: peer.node_id,
+            peer_subjects: [peer.node_id | cat_subjects],
+            auth_mode: :case,
+            fabric_index: cs.fabric_index
+          )
 
-          {:established, :status_report, sr_payload, session,
-           %{cs | state: :established, peer_node_id: peer_node_id}}
-        else
-          {:error, :signature_verification_failed}
-        end
-
-      {:error, reason} ->
-        {:error, reason}
+        {:established, :status_report, sr_payload, session,
+         %{cs | state: :established, peer_node_id: peer.node_id}}
+      else
+        {:error, :signature_verification_failed}
+      end
     end
   end
 
-  defp case_peer_subjects(peer_node_id, decoded_noc) do
-    cat_subjects =
-      decoded_noc
-      |> Map.get(:case_authenticated_tags, [])
-      |> List.wrap()
-      |> Enum.filter(&is_integer/1)
-      |> Enum.map(&Bitwise.bor(0xFFFFFFFD00000000, &1))
+  # ── Peer certificates ─────────────────────────────────────────────
 
-    [peer_node_id | cat_subjects]
-    |> Enum.reject(&(is_nil(&1) or &1 == 0))
-    |> Enum.uniq()
+  # The peer's Sigma signature only means something once its NOC chains to
+  # the fabric's root and names the expected peer. Without this, any node
+  # holding the fabric's IPK could pose as any other node, the administrator
+  # included. A device accepts any node in its own fabric.
+  defp verify_peer_certificates(cs, %{noc: noc, icac: icac}) do
+    case OperationalCertificate.verify_noc(noc, icac, cs.root_public_key) do
+      {:ok, peer}
+      when peer.fabric_id == cs.fabric_id and cs.peer_node_id in [nil, peer.node_id] ->
+        {:ok, peer}
+
+      _ ->
+        {:error, :invalid_certificate}
+    end
   end
 end
