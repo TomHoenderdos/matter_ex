@@ -47,7 +47,7 @@ defmodule MatterEx.IM.Router do
   def handle_read(device, %IM.ReadRequest{} = req, context \\ %{auth_mode: :pase}) do
     trace_context = Map.take(context, [:auth_mode, :fabric_index, :node_id])
 
-    Logger.info(
+    Logger.debug(
       "[DEBUG-home] read paths=#{inspect(req.attribute_paths)} events=#{inspect(req.event_requests)} filters=#{inspect(req.data_version_filters)} ctx=#{inspect(trace_context)}"
     )
 
@@ -73,7 +73,7 @@ defmodule MatterEx.IM.Router do
     event_reports = read_events(device, req.event_requests, req.event_filters)
 
     summary = summarize_reports(reports)
-    Logger.info("[DEBUG-home] read result=#{inspect(summary)} events=#{length(event_reports)}")
+    Logger.debug("[DEBUG-home] read result=#{inspect(summary)} events=#{length(event_reports)}")
 
     MatterEx.DebugTrace.record(%{
       op: :read,
@@ -176,7 +176,7 @@ defmodule MatterEx.IM.Router do
     trace_context = Map.take(context, [:auth_mode, :fabric_index, :node_id])
     paths = Enum.map(req.write_requests, & &1.path)
 
-    Logger.info("[DEBUG-home] write paths=#{inspect(paths)} ctx=#{inspect(trace_context)}")
+    Logger.debug("[DEBUG-home] write paths=#{inspect(paths)} ctx=#{inspect(trace_context)}")
 
     responses =
       Enum.map(req.write_requests, fn write ->
@@ -223,7 +223,7 @@ defmodule MatterEx.IM.Router do
         end
       end)
 
-    Logger.info("[DEBUG-home] write result=#{inspect(responses)}")
+    Logger.debug("[DEBUG-home] write result=#{inspect(responses)}")
 
     MatterEx.DebugTrace.record(%{
       op: :write,
@@ -241,7 +241,7 @@ defmodule MatterEx.IM.Router do
     trace_context = Map.take(context, [:auth_mode, :fabric_index, :node_id])
     paths = Enum.map(req.invoke_requests, & &1.path)
 
-    Logger.info("[DEBUG-home] invoke paths=#{inspect(paths)} ctx=#{inspect(trace_context)}")
+    Logger.debug("[DEBUG-home] invoke paths=#{inspect(paths)} ctx=#{inspect(trace_context)}")
 
     responses =
       Enum.map(req.invoke_requests, fn invoke ->
@@ -304,7 +304,7 @@ defmodule MatterEx.IM.Router do
       end)
 
     summary = summarize_invokes(responses)
-    Logger.info("[DEBUG-home] invoke result=#{inspect(summary)}")
+    Logger.debug("[DEBUG-home] invoke result=#{inspect(summary)}")
 
     MatterEx.DebugTrace.record(%{
       op: :invoke,
