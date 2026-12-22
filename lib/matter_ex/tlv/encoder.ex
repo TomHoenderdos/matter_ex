@@ -170,9 +170,14 @@ defmodule MatterEx.TLV.Encoder do
     [control(tc, @array_type), tag, inner, <<@end_of_container>>]
   end
 
-  # List with anonymous elements
+  # List in the given order; `{tag, value}` elements are tagged, others anonymous
   defp encode_with_tag(tc, tag, {:list, list}) when is_list(list) do
-    inner = Enum.map(list, &encode_anonymous/1)
+    inner =
+      Enum.map(list, fn
+        {t, v} when is_integer(t) -> encode_context(t, v)
+        v -> encode_anonymous(v)
+      end)
+
     [control(tc, @list_type), tag, inner, <<@end_of_container>>]
   end
 

@@ -84,10 +84,14 @@ defmodule MatterEx.Crypto.Certificate do
 
   @doc """
   Verify an ECDSA-SHA256 signature over P-256 (DER-encoded signature).
+
+  Returns false for a public key that is not a point on the curve.
   """
   @spec verify(binary(), binary(), binary()) :: boolean()
   def verify(message, signature, public_key) do
     :crypto.verify(:ecdsa, :sha256, message, signature, [public_key, @curve])
+  rescue
+    _ in [ArgumentError, ErlangError] -> false
   end
 
   @doc """
