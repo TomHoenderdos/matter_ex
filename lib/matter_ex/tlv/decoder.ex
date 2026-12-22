@@ -22,6 +22,23 @@ defmodule MatterEx.TLV.Decoder do
     {tag, value, rest}
   end
 
+  @doc """
+  Like `decode_element/1`, but every container becomes a list of
+  `{tag, value}` in wire order, so repeated tags and their order survive.
+  """
+  @spec decode_element_ordered(binary()) :: {term(), term(), binary()}
+  def decode_element_ordered(<<control, rest::binary>> = binary) do
+    elem_type = control &&& 0x1F
+
+    if elem_type in [0x15, 0x16, 0x17] do
+      {tag, rest} = decode_tag(control >>> 5 &&& 0x07, rest)
+      {elements, rest} = decode_container_ordered(rest, [])
+      {tag, elements, rest}
+    else
+      decode_element(binary)
+    end
+  end
+
   ## Tag decoding
 
   defp decode_tag(0, rest), do: {:anonymous, rest}
@@ -142,6 +159,13 @@ defmodule MatterEx.TLV.Decoder do
   defp decode_container_list(binary, acc) do
     {_tag, value, rest} = decode_element(binary)
     decode_container_list(rest, [value | acc])
+  end
+
+  defp decode_container_ordered(<<0x18, rest::binary>>, acc), do: {Enum.reverse(acc), rest}
+
+  defp decode_container_ordered(binary, acc) do
+    {tag, value, rest} = decode_element_ordered(binary)
+    decode_container_ordered(rest, [{tag, value} | acc])
   end
 
   ## Shared helpers

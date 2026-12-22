@@ -6,6 +6,7 @@ defmodule MatterEx.MixProject do
       app: :matter_ex,
       version: "0.5.0",
       elixir: "~> 1.17",
+      elixirc_paths: elixirc_paths(Mix.env()),
       description: "A Matter (smart home) protocol stack in pure Elixir",
       start_permanent: Mix.env() == :prod,
       deps: deps(),
@@ -18,6 +19,9 @@ defmodule MatterEx.MixProject do
       ]
     ]
   end
+
+  defp elixirc_paths(:test), do: ["lib", "test/support"]
+  defp elixirc_paths(_env), do: ["lib"]
 
   defp package do
     [

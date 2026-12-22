@@ -644,4 +644,18 @@ defmodule MatterEx.TLVTest do
       assert expected == roundtrip(input)
     end
   end
+
+  describe "ordered lists" do
+    test "a list keeps the order of tagged elements, repeated tags included" do
+      tlv = TLV.encode(%{1 => {:list, [{22, {:uint, 2}}, {17, {:uint, 1}}, {22, {:uint, 3}}]}})
+
+      assert TLV.decode_ordered(tlv) == [{1, [{22, 2}, {17, 1}, {22, 3}]}]
+    end
+
+    test "decode_ordered keeps nested containers in order too" do
+      tlv = TLV.encode(%{1 => {:struct, %{2 => {:bool, true}}}, 3 => {:array, [{:uint, 5}]}})
+
+      assert TLV.decode_ordered(tlv) == [{1, [{2, true}]}, {3, [{:anonymous, 5}]}]
+    end
+  end
 end

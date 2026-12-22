@@ -6,6 +6,7 @@ defmodule MatterEx.MessageHandlerTest do
   alias MatterEx.{PASE, SecureChannel}
   alias MatterEx.Protocol.{MessageCodec, ProtocolID}
   alias MatterEx.Protocol.MessageCodec.{Header, ProtoHeader}
+  alias MatterEx.TestFabric
 
   @passcode 20_202_021
   @salt :crypto.strong_rand_bytes(32)
@@ -1517,12 +1518,13 @@ defmodule MatterEx.MessageHandlerTest do
       :ok
     end
 
+    # Returns the handler and what an initiator in the same fabric needs.
     defp new_handler_with_case(opts) do
       device = Keyword.get(opts, :device)
 
-      {pub, priv} = MatterEx.Crypto.Certificate.generate_keypair()
-      noc = MatterEx.CASE.Messages.encode_noc(1, 1, pub)
-      ipk = Keyword.get(opts, :ipk, :crypto.strong_rand_bytes(16))
+      fabric = TestFabric.new(1)
+      {noc, priv} = TestFabric.noc(fabric, 1)
+      epoch_key = Keyword.get(opts, :ipk, :crypto.strong_rand_bytes(16))
 
       handler =
         MessageHandler.new(
@@ -1533,22 +1535,23 @@ defmodule MatterEx.MessageHandlerTest do
           local_session_id: 1,
           noc: noc,
           private_key: priv,
-          ipk: ipk,
+          ipk: epoch_key,
+          root_cert: fabric.rcac,
           node_id: 1,
           fabric_id: 1
         )
 
-      {handler, ipk}
+      {handler, %{fabric: fabric, ipk: TestFabric.operational_ipk(fabric, epoch_key)}}
     end
 
-    defp new_case_initiator(ipk) do
-      {pub, priv} = MatterEx.Crypto.Certificate.generate_keypair()
-      noc = MatterEx.CASE.Messages.encode_noc(2, 1, pub)
+    defp new_case_initiator(%{fabric: fabric, ipk: ipk}) do
+      {noc, priv} = TestFabric.noc(fabric, 2)
 
       MatterEx.CASE.new_initiator(
         noc: noc,
         private_key: priv,
         ipk: ipk,
+        root_public_key: fabric.root_public_key,
         node_id: 2,
         fabric_id: 1,
         local_session_id: 100,
@@ -1578,8 +1581,8 @@ defmodule MatterEx.MessageHandlerTest do
       IO.iodata_to_binary(MessageCodec.encode(header, proto))
     end
 
-    defp run_case_handshake(handler, ipk) do
-      init = new_case_initiator(ipk)
+    defp run_case_handshake(handler, peer) do
+      init = new_case_initiator(peer)
       exchange_id = 10
 
       # Step 1: Initiator sends Sigma1
@@ -1612,8 +1615,8 @@ defmodule MatterEx.MessageHandlerTest do
     end
 
     test "Sigma1 → Sigma2 response via MessageHandler" do
-      {handler, ipk} = new_handler_with_case(device: TestLight)
-      init = new_case_initiator(ipk)
+      {handler, peer} = new_handler_with_case(device: TestLight)
+      init = new_case_initiator(peer)
 
       {:send, :case_sigma1, sigma1_payload, _init} = MatterEx.CASE.initiate(init)
       frame = build_case_frame(:case_sigma1, sigma1_payload, 10, 0)
@@ -1630,8 +1633,8 @@ defmodule MatterEx.MessageHandlerTest do
     end
 
     test "full CASE handshake through MessageHandler → session established" do
-      {handler, ipk} = new_handler_with_case(device: TestLight)
-      {_init_session, handler, session_id} = run_case_handshake(handler, ipk)
+      {handler, peer} = new_handler_with_case(device: TestLight)
+      {_init_session, handler, session_id} = run_case_handshake(handler, peer)
 
       assert Map.has_key?(handler.sessions, session_id)
       entry = handler.sessions[session_id]
@@ -1639,12 +1642,12 @@ defmodule MatterEx.MessageHandlerTest do
     end
 
     test "new CASE session replaces old session from same fabric peer" do
-      {handler, ipk} = new_handler_with_case(device: TestLight)
+      {handler, peer} = new_handler_with_case(device: TestLight)
 
-      {_init_session1, handler, session_id1} = run_case_handshake(handler, ipk)
+      {_init_session1, handler, session_id1} = run_case_handshake(handler, peer)
       assert Map.has_key?(handler.sessions, session_id1)
 
-      {_init_session2, handler, session_id2} = run_case_handshake(handler, ipk)
+      {_init_session2, handler, session_id2} = run_case_handshake(handler, peer)
 
       refute Map.has_key?(handler.sessions, session_id1)
       assert Map.has_key?(handler.sessions, session_id2)
@@ -1659,8 +1662,8 @@ defmodule MatterEx.MessageHandlerTest do
     end
 
     test "encrypted IM after CASE session with ACL" do
-      {handler, ipk} = new_handler_with_case(device: TestLight)
-      {init_session, handler, _session_id} = run_case_handshake(handler, ipk)
+      {handler, peer} = new_handler_with_case(device: TestLight)
+      {init_session, handler, _session_id} = run_case_handshake(handler, peer)
 
       # Seed admin ACL entry for the CASE initiator (node_id=2, fabric=1)
       seed_acl(TestLight, 2)
@@ -1695,14 +1698,14 @@ defmodule MatterEx.MessageHandlerTest do
     end
 
     test "PASE and CASE can coexist" do
-      {handler, ipk} = new_handler_with_case(device: TestLight)
+      {handler, peer} = new_handler_with_case(device: TestLight)
 
       # First: PASE handshake
       {_pase_session, handler} = run_pase_handshake(handler)
       assert Map.has_key?(handler.sessions, 1)
 
       # Then: CASE handshake
-      {_init_session, handler, case_session_id} = run_case_handshake(handler, ipk)
+      {_init_session, handler, case_session_id} = run_case_handshake(handler, peer)
       assert Map.has_key?(handler.sessions, case_session_id)
 
       # Both sessions exist
@@ -1710,7 +1713,7 @@ defmodule MatterEx.MessageHandlerTest do
     end
 
     test "case_sigma2_resume routed to CASE handler, not PASE" do
-      {handler, _ipk} = new_handler_with_case(device: TestLight)
+      {handler, _peer} = new_handler_with_case(device: TestLight)
 
       # Send a case_sigma2_resume opcode — should go to CASE handler (error),
       # not crash in PASE
@@ -1722,8 +1725,8 @@ defmodule MatterEx.MessageHandlerTest do
 
     test "multi-fabric: two fabrics can each accept CASE" do
       # Create handler with fabric 1
-      {pub1, priv1} = MatterEx.Crypto.Certificate.generate_keypair()
-      noc1 = MatterEx.CASE.Messages.encode_noc(1, 1, pub1)
+      fabric1 = TestFabric.new(1)
+      {noc1, priv1} = TestFabric.noc(fabric1, 1)
       ipk1 = :crypto.strong_rand_bytes(16)
 
       handler =
@@ -1736,14 +1739,15 @@ defmodule MatterEx.MessageHandlerTest do
           noc: noc1,
           private_key: priv1,
           ipk: ipk1,
+          root_cert: fabric1.rcac,
           node_id: 1,
           fabric_id: 1,
           fabric_index: 1
         )
 
       # Add fabric 2
-      {pub2, priv2} = MatterEx.Crypto.Certificate.generate_keypair()
-      noc2 = MatterEx.CASE.Messages.encode_noc(10, 2, pub2)
+      fabric2 = TestFabric.new(2)
+      {noc2, priv2} = TestFabric.noc(fabric2, 10)
       ipk2 = :crypto.strong_rand_bytes(16)
 
       handler =
@@ -1751,6 +1755,7 @@ defmodule MatterEx.MessageHandlerTest do
           noc: noc2,
           private_key: priv2,
           ipk: ipk2,
+          root_cert: fabric2.rcac,
           node_id: 10,
           fabric_id: 2,
           fabric_index: 2
@@ -1759,14 +1764,14 @@ defmodule MatterEx.MessageHandlerTest do
       assert map_size(handler.case_states) == 2
 
       # Initiator for fabric 1
-      {init_pub1, init_priv1} = MatterEx.Crypto.Certificate.generate_keypair()
-      init_noc1 = MatterEx.CASE.Messages.encode_noc(2, 1, init_pub1)
+      {init_noc1, init_priv1} = TestFabric.noc(fabric1, 2)
 
       init1 =
         MatterEx.CASE.new_initiator(
           noc: init_noc1,
           private_key: init_priv1,
-          ipk: ipk1,
+          ipk: TestFabric.operational_ipk(fabric1, ipk1),
+          root_public_key: fabric1.root_public_key,
           node_id: 2,
           fabric_id: 1,
           local_session_id: 100,
@@ -1790,14 +1795,14 @@ defmodule MatterEx.MessageHandlerTest do
       assert Map.has_key?(handler.sessions, sid1)
 
       # Initiator for fabric 2
-      {init_pub2, init_priv2} = MatterEx.Crypto.Certificate.generate_keypair()
-      init_noc2 = MatterEx.CASE.Messages.encode_noc(20, 2, init_pub2)
+      {init_noc2, init_priv2} = TestFabric.noc(fabric2, 20)
 
       init2 =
         MatterEx.CASE.new_initiator(
           noc: init_noc2,
           private_key: init_priv2,
-          ipk: ipk2,
+          ipk: TestFabric.operational_ipk(fabric2, ipk2),
+          root_public_key: fabric2.root_public_key,
           node_id: 20,
           fabric_id: 2,
           local_session_id: 200,
@@ -1951,13 +1956,13 @@ defmodule MatterEx.MessageHandlerTest do
       nocsr_decoded = MatterEx.TLV.decode(cmd_data.fields[0])
       pub_key = MatterEx.Crypto.Certificate.pubkey_from_csr(nocsr_decoded[1])
 
-      root_cert = :crypto.strong_rand_bytes(200)
+      fabric = TestFabric.new(1)
 
       {_response, comm_session, handler} =
-        send_invoke(handler, comm_session, 0, 0x003E, 0x0B, %{0 => {:bytes, root_cert}})
+        send_invoke(handler, comm_session, 0, 0x003E, 0x0B, %{0 => {:bytes, fabric.rcac}})
 
       ipk = :crypto.strong_rand_bytes(16)
-      noc = MatterEx.CASE.Messages.encode_noc(42, 1, pub_key)
+      {noc, nil} = TestFabric.noc(fabric, 42, public_key: pub_key)
 
       {_response, comm_session, handler} =
         send_invoke(handler, comm_session, 0, 0x003E, 0x06, %{
@@ -1975,14 +1980,14 @@ defmodule MatterEx.MessageHandlerTest do
       handler = MessageHandler.update_case(handler, Keyword.new(creds))
 
       # Now do a CASE handshake with the commissioned credentials
-      {init_pub, init_priv} = MatterEx.Crypto.Certificate.generate_keypair()
-      init_noc = MatterEx.CASE.Messages.encode_noc(2, 1, init_pub)
+      {init_noc, init_priv} = TestFabric.noc(fabric, 2)
 
       init =
         MatterEx.CASE.new_initiator(
           noc: init_noc,
           private_key: init_priv,
-          ipk: ipk,
+          ipk: TestFabric.operational_ipk(fabric, ipk),
+          root_public_key: fabric.root_public_key,
           node_id: 2,
           fabric_id: 1,
           local_session_id: 200,
@@ -2025,17 +2030,16 @@ defmodule MatterEx.MessageHandlerTest do
           0 => {:bytes, :crypto.strong_rand_bytes(32)}
         })
 
+      fabric = TestFabric.new(1)
       [{:command, cmd_data}] = response.invoke_responses
       nocsr_decoded = MatterEx.TLV.decode(cmd_data.fields[0])
       pub_key = MatterEx.Crypto.Certificate.pubkey_from_csr(nocsr_decoded[1])
 
       {_response, comm_session, handler} =
-        send_invoke(handler, comm_session, 0, 0x003E, 0x0B, %{
-          0 => {:bytes, :crypto.strong_rand_bytes(200)}
-        })
+        send_invoke(handler, comm_session, 0, 0x003E, 0x0B, %{0 => {:bytes, fabric.rcac}})
 
       ipk = :crypto.strong_rand_bytes(16)
-      noc = MatterEx.CASE.Messages.encode_noc(42, 1, pub_key)
+      {noc, nil} = TestFabric.noc(fabric, 42, public_key: pub_key)
 
       {_response, comm_session, handler} =
         send_invoke(handler, comm_session, 0, 0x003E, 0x06, %{
@@ -2051,14 +2055,14 @@ defmodule MatterEx.MessageHandlerTest do
       creds = MatterEx.Commissioning.get_credentials()
       handler = MessageHandler.update_case(handler, Keyword.new(creds))
 
-      {init_pub, init_priv} = MatterEx.Crypto.Certificate.generate_keypair()
-      init_noc = MatterEx.CASE.Messages.encode_noc(2, 1, init_pub)
+      {init_noc, init_priv} = TestFabric.noc(fabric, 2)
 
       init =
         MatterEx.CASE.new_initiator(
           noc: init_noc,
           private_key: init_priv,
-          ipk: ipk,
+          ipk: TestFabric.operational_ipk(fabric, ipk),
+          root_public_key: fabric.root_public_key,
           node_id: 2,
           fabric_id: 1,
           local_session_id: 200,
@@ -2161,8 +2165,8 @@ defmodule MatterEx.MessageHandlerTest do
     end
 
     test "CASE session denied when no ACL entries" do
-      {handler, ipk} = new_handler_with_case(device: TestLight)
-      {init_session, handler, _session_id} = run_case_handshake(handler, ipk)
+      {handler, peer} = new_handler_with_case(device: TestLight)
+      {init_session, handler, _session_id} = run_case_handshake(handler, peer)
 
       # No ACL entries seeded — CASE read should be denied
       read_req =
@@ -2192,8 +2196,8 @@ defmodule MatterEx.MessageHandlerTest do
     end
 
     test "CASE session allowed with admin ACL entry" do
-      {handler, ipk} = new_handler_with_case(device: TestLight)
-      {init_session, handler, _session_id} = run_case_handshake(handler, ipk)
+      {handler, peer} = new_handler_with_case(device: TestLight)
+      {init_session, handler, _session_id} = run_case_handshake(handler, peer)
 
       # Seed admin ACL for the CASE initiator (node_id=2)
       seed_acl(TestLight, 2)
@@ -2225,8 +2229,8 @@ defmodule MatterEx.MessageHandlerTest do
     end
 
     test "CASE session with View privilege can read but not invoke" do
-      {handler, ipk} = new_handler_with_case(device: TestLight)
-      {init_session, handler, _session_id} = run_case_handshake(handler, ipk)
+      {handler, peer} = new_handler_with_case(device: TestLight)
+      {init_session, handler, _session_id} = run_case_handshake(handler, peer)
 
       # Seed View-only ACL (privilege=1) for initiator
       seed_acl(TestLight, 2, 1)

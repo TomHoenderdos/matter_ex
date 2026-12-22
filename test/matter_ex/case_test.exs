@@ -4,43 +4,58 @@ defmodule MatterEx.CASETest do
   alias MatterEx.CASE
   alias MatterEx.CASE.Messages
   alias MatterEx.Crypto.Certificate
+  alias MatterEx.TestFabric
 
   @ipk :crypto.strong_rand_bytes(16)
   @fabric_id 1
 
-  # Helper: generate a keypair and NOC for testing
-  defp generate_credentials(node_id) do
-    {pub, priv} = Certificate.generate_keypair()
-    noc = Messages.encode_noc(node_id, @fabric_id, pub)
-    {noc, priv, pub}
-  end
+  @fabric TestFabric.new(@fabric_id)
 
-  defp new_device(node_id, session_id) do
-    {noc, priv, _pub} = generate_credentials(node_id)
+  # Options: :credentials ({noc, private_key}), :icac, :root_public_key.
+  defp new_device(node_id, session_id, opts \\ []) do
+    {noc, priv} =
+      Keyword.get_lazy(opts, :credentials, fn -> TestFabric.noc(@fabric, node_id) end)
 
     CASE.new_device(
       noc: noc,
+      icac: opts[:icac],
       private_key: priv,
       ipk: @ipk,
+      root_public_key: Keyword.get(opts, :root_public_key, @fabric.root_public_key),
       node_id: node_id,
       fabric_id: @fabric_id,
       local_session_id: session_id
     )
   end
 
-  defp new_initiator(node_id, session_id, peer_node_id) do
-    {noc, priv, _pub} = generate_credentials(node_id)
+  defp new_initiator(node_id, session_id, peer_node_id, opts \\ []) do
+    {noc, priv} =
+      Keyword.get_lazy(opts, :credentials, fn -> TestFabric.noc(@fabric, node_id) end)
 
     CASE.new_initiator(
       noc: noc,
+      icac: opts[:icac],
       private_key: priv,
-      ipk: @ipk,
+      ipk: Keyword.get(opts, :ipk, @ipk),
+      root_public_key: Keyword.get(opts, :root_public_key, @fabric.root_public_key),
       node_id: node_id,
       fabric_id: @fabric_id,
       local_session_id: session_id,
       peer_node_id: peer_node_id,
       peer_fabric_id: @fabric_id
     )
+  end
+
+  # Runs CASE until one side finishes or refuses. Returns which side did and
+  # its result.
+  defp handshake(device, init) do
+    {:send, :case_sigma1, sigma1, init} = CASE.initiate(init)
+    {:reply, :case_sigma2, sigma2, device} = CASE.handle(device, :case_sigma1, sigma1)
+
+    case CASE.handle(init, :case_sigma2, sigma2) do
+      {:send, :case_sigma3, sigma3, _init} -> {:device, CASE.handle(device, :case_sigma3, sigma3)}
+      error -> {:initiator, error}
+    end
   end
 
   # ── Constructor tests ──────────────────────────────────────────
@@ -168,20 +183,7 @@ defmodule MatterEx.CASETest do
 
       # Initiator uses different IPK — destination_id won't match because
       # it's derived from HMAC-SHA256(IPK, ...)
-      {noc, priv, _pub} = generate_credentials(2)
-      wrong_ipk = :crypto.strong_rand_bytes(16)
-
-      init =
-        CASE.new_initiator(
-          noc: noc,
-          private_key: priv,
-          ipk: wrong_ipk,
-          node_id: 2,
-          fabric_id: @fabric_id,
-          local_session_id: 20,
-          peer_node_id: 1,
-          peer_fabric_id: @fabric_id
-        )
+      init = new_initiator(2, 20, 1, ipk: :crypto.strong_rand_bytes(16))
 
       {:send, :case_sigma1, sigma1, _init} = CASE.initiate(init)
       # Device rejects Sigma1 because destination_id doesn't match
@@ -195,28 +197,11 @@ defmodule MatterEx.CASETest do
       # NOC contains real_pub, but initiator signs with wrong_priv
       {_wrong_pub, wrong_priv} = Certificate.generate_keypair()
       {real_pub, _real_priv} = Certificate.generate_keypair()
-      noc = Messages.encode_noc(2, @fabric_id, real_pub)
-
-      init =
-        CASE.new_initiator(
-          noc: noc,
-          private_key: wrong_priv,
-          ipk: @ipk,
-          node_id: 2,
-          fabric_id: @fabric_id,
-          local_session_id: 20,
-          peer_node_id: 1,
-          peer_fabric_id: @fabric_id
-        )
-
-      {:send, :case_sigma1, sigma1, init} = CASE.initiate(init)
-
-      # Use the SAME device object throughout so ephemeral keys (and shared_secret) are consistent
-      {:reply, :case_sigma2, sigma2, device} = CASE.handle(device, :case_sigma1, sigma1)
-      {:send, :case_sigma3, sigma3, _init} = CASE.handle(init, :case_sigma2, sigma2)
+      {noc, nil} = TestFabric.noc(@fabric, 2, public_key: real_pub)
+      init = new_initiator(2, 20, 1, credentials: {noc, wrong_priv})
 
       # Device decrypts successfully (same shared_secret) but signature check fails
-      assert {:error, :signature_verification_failed} = CASE.handle(device, :case_sigma3, sigma3)
+      assert {:device, {:error, :signature_verification_failed}} = handshake(device, init)
     end
 
     test "unexpected message returns error" do
@@ -237,6 +222,61 @@ defmodule MatterEx.CASETest do
     test "device rejects unexpected case_sigma2_resume opcode" do
       device = new_device(1, 10)
       assert {:error, :unexpected_message} = CASE.handle(device, :case_sigma2_resume, <<0>>)
+    end
+  end
+
+  # ── Peer certificates ──────────────────────────────────────
+
+  describe "peer certificates" do
+    test "may chain to the root through an ICAC, with CATs for the ACL" do
+      icac = TestFabric.icac(@fabric)
+      device_credentials = TestFabric.noc(@fabric, 1, issuer: icac.issuer)
+      init_credentials = TestFabric.noc(@fabric, 2, issuer: icac.issuer, cats: [0x0001_0001])
+
+      device = new_device(1, 10, credentials: device_credentials, icac: icac.tlv)
+      init = new_initiator(2, 20, 1, credentials: init_credentials, icac: icac.tlv)
+
+      assert {:device, {:established, :status_report, _sr, session, _device}} =
+               handshake(device, init)
+
+      assert session.peer_subjects == [2, 0xFFFF_FFFD_0001_0001]
+    end
+
+    test "the device refuses an initiator whose NOC another root signed" do
+      # Anyone holding the fabric's IPK can make a NOC for the administrator's
+      # node id and sign Sigma3 with it.
+      forged = TestFabric.noc(TestFabric.new(@fabric_id), 2)
+
+      assert {:device, {:error, :invalid_certificate}} =
+               handshake(new_device(1, 10), new_initiator(2, 20, 1, credentials: forged))
+    end
+
+    test "the initiator refuses a device whose NOC another root signed" do
+      forged = TestFabric.noc(TestFabric.new(@fabric_id), 1)
+
+      assert {:initiator, {:error, :invalid_certificate}} =
+               handshake(new_device(1, 10, credentials: forged), new_initiator(2, 20, 1))
+    end
+
+    test "the initiator refuses a NOC for another node than it asked for" do
+      other_node = TestFabric.noc(@fabric, 3)
+
+      assert {:initiator, {:error, :invalid_certificate}} =
+               handshake(new_device(1, 10, credentials: other_node), new_initiator(2, 20, 1))
+    end
+
+    test "the device refuses a NOC for another fabric under the same root" do
+      other_fabric = TestFabric.noc(@fabric, 2, fabric_id: 2)
+
+      assert {:device, {:error, :invalid_certificate}} =
+               handshake(new_device(1, 10), new_initiator(2, 20, 1, credentials: other_fabric))
+    end
+
+    test "the device refuses every initiator without a root key" do
+      device = %{new_device(1, 10, root_public_key: nil) | skip_dest_check: true}
+
+      assert {:device, {:error, :invalid_certificate}} =
+               handshake(device, new_initiator(2, 20, 1))
     end
   end
 

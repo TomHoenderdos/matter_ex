@@ -31,6 +31,13 @@ defmodule MatterEx.Crypto.CertificateTest do
       assert Certificate.verify(message, signature, pub)
     end
 
+    test "a public key that is not on the curve verifies nothing" do
+      {_pub, priv} = Certificate.generate_keypair()
+      signature = Certificate.sign("hello matter", priv)
+
+      refute Certificate.verify("hello matter", signature, <<4>> <> :binary.copy(<<1>>, 64))
+    end
+
     test "empty message" do
       {pub, priv} = Certificate.generate_keypair()
       signature = Certificate.sign(<<>>, priv)
